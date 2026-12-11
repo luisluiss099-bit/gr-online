@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Servidor do modo online do Gangstar Rio Legacy Edition Remaster V1 (AL64), etapa 1: jogadores a pe.
-# So repassa o estado de cada jogador para os outros (20 vezes por segundo). Nao guarda save nem nada do jogo.
+# So repassa o estado de cada jogador para os outros (10 vezes por segundo). Nao guarda save nem nada do jogo.
 # Roda no Termux, no PC (Windows/Linux/Mac com Python 3), numa VPS ou no Render (gratis, sem cartao).
 # So usa a biblioteca padrao do Python.
 #
@@ -18,6 +18,7 @@
 #   2 BEMVINDO servidor -> cliente: id u8, max u8
 #   3 ESTADO  cliente -> servidor: seq u32, flags u8, x y z f32, direcao f32 (rad), velocidade f32 (cm/s)
 #   4 MUNDO   servidor -> cliente: n u8, n x (id u8, seq u32, flags u8, x y z f32, direcao f32, velocidade f32)
+#             10 vezes por segundo, so com quem esta a ate 300 m; nao vai quando nao ha ninguem perto
 #   5 NOMES   servidor -> cliente: n u8, n x (id u8, nome 16 bytes)
 #   6 TCHAU   cliente -> servidor
 #   7 CHEIO   servidor -> cliente
@@ -30,6 +31,8 @@ ST = struct.Struct('<IB5f')            # estado: seq, flags, x, y, z, direcao, v
 ENT = struct.Struct('<BIB5f')          # entrada do MUNDO
 TIMEOUT = 6.0
 FANTASMA_ATRASO = 2.0
+RAIO_VISAO = 30000.0                   # cm: so manda quem esta a ate 300 m (o jogo mostra ate 150 m)
+F_FORA = 4
 ID_FANTASMA = 100                      # id do fantasma = 100 + id do jogador
 WS_GUID = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -80,6 +83,8 @@ class Sala:
                 j = self.por_con[con] = Jogador(jid, con, token, nome)
                 log('[+] %s entrou (id %d, %s) - %d online' % (nome, jid, con.desc, len(self.por_con)))
                 self.ultimo_nomes = 0.0
+            if j.nome != nome:            # trocou o nome no jogo
+                log('[*] %s agora e %s' % (j.nome, nome)); j.nome = nome; self.ultimo_nomes = 0.0
             j.visto = agora
             con.enviar(b'GR' + bytes([VER, BEMVINDO, j.id, self.max]))
         elif t == ESTADO and j and len(pkt) >= 4 + ST.size:
@@ -117,15 +122,28 @@ class Sala:
             pk = self.nomes_pkt()
             for con in self.por_con:
                 con.enviar(pk)
+        # Economia de banda (o Render gratis da 5 GB/mes de saida): 10 vezes por segundo, so jogadores perto,
+        # e nada para quem esta sozinho ou fora do jogo (menu, carregando). NOMES (a cada 2 s) mantem a conexao viva.
+        r2 = RAIO_VISAO * RAIO_VISAO
         for con, j in self.por_con.items():
-            ents = [ENT.pack(o.id, *o.estado) for o in self.por_con.values() if o is not j and o.estado]
+            me = j.estado
+            if not me or me[1] & F_FORA:
+                continue
+            ents = []
+            for o in self.por_con.values():
+                e = o.estado
+                if o is j or not e or e[1] & F_FORA: continue
+                if (e[2] - me[2]) ** 2 + (e[3] - me[3]) ** 2 > r2: continue
+                ents.append(ENT.pack(o.id, *e))
             if self.fantasma:
                 alvo, antigo = agora - FANTASMA_ATRASO, None
                 for tm, st in j.hist:
                     if tm <= alvo: antigo = st
                     else: break
-                if antigo:
+                if antigo and not antigo[1] & F_FORA:
                     ents.append(ENT.pack(ID_FANTASMA + j.id, *antigo))
+            if not ents:
+                continue
             ents = ents[:60]
             con.enviar(b'GR' + bytes([VER, MUNDO, len(ents)]) + b''.join(ents))
 
@@ -260,7 +278,7 @@ async def principal(a):
         if a.ws: log('No jogo (WebSocket): servidor = ws://<IP deste aparelho>:%d' % a.ws)
         log('Ctrl+C para parar.')
     while True:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)
         sala.tick()
 
 
