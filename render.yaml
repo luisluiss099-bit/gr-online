@@ -1,0 +1,10 @@
+# Blueprint do Render (opcional): New > Blueprint aponta para este repositorio e preenche tudo sozinho.
+services:
+  - type: web
+    name: gr-online
+    runtime: python
+    plan: free
+    region: virginia
+    buildCommand: echo ok
+    startCommand: python servidor.py --render --fantasma
+    healthCheckPath: /

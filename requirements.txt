@@ -1,0 +1,1 @@
+# o servidor so usa a biblioteca padrao do Python
