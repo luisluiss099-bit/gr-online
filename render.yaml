@@ -6,5 +6,5 @@ services:
     plan: free
     region: virginia
     buildCommand: echo ok
-    startCommand: python servidor.py --render --fantasma
+    startCommand: python servidor.py --render --max 16
     healthCheckPath: /

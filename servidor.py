@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Servidor do modo online do Gangstar Rio Legacy Edition Remaster V1 (AL64), etapa 1: jogadores a pe.
+# Servidor do modo online do Gangstar Rio Legacy Edition Remaster V1 (AL64), etapa 2 (1.16): a pe, carros, carona, socos e tiros.
 # So repassa o estado de cada jogador para os outros (10 vezes por segundo). Nao guarda save nem nada do jogo.
 # Roda no Termux, no PC (Windows/Linux/Mac com Python 3), numa VPS ou no Render (gratis, sem cartao).
 # So usa a biblioteca padrao do Python.
@@ -22,11 +22,16 @@
 #   5 NOMES   servidor -> cliente: n u8, n x (id u8, nome 16 bytes)
 #   6 TCHAU   cliente -> servidor
 #   7 CHEIO   servidor -> cliente
+#   8 EVENTO  cliente -> servidor: tipo u8 + dados (soco, tiro, entrar no carro); servidor -> clientes perto: id u8 + tipo + dados
+#   9 ESTADO2 cliente -> servidor: ESTADO + 18 bytes (carro: modelo s16, assento s8, dono u8, angulo/vx/vy f32, arma s8, extra u8)
+#  10 MUNDO2  servidor -> cliente: como o MUNDO, cada entrada com os 18 bytes do ESTADO2 (para quem manda ESTADO2)
 # flags: 1 = a pe e visivel, 2 = em veiculo, 4 = morto/carregando
 import argparse, asyncio, base64, collections, hashlib, os, ssl, struct, sys, time
 
 VER = 1
-OLA, BEMVINDO, ESTADO, MUNDO, NOMES, TCHAU, CHEIO = 1, 2, 3, 4, 5, 6, 7
+OLA, BEMVINDO, ESTADO, MUNDO, NOMES, TCHAU, CHEIO, EVENTO, ESTADO2, MUNDO2 = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+EXT_VAZIO = struct.pack('<hbBfffbB', -1, -1, 255, 0.0, 0.0, 0.0, -1, 0)
+EXT_TAM = len(EXT_VAZIO)
 ST = struct.Struct('<IB5f')            # estado: seq, flags, x, y, z, direcao, velocidade
 ENT = struct.Struct('<BIB5f')          # entrada do MUNDO
 TIMEOUT = 6.0
@@ -46,6 +51,8 @@ class Jogador:
         self.id, self.con, self.token, self.nome = jid, con, token, nome
         self.visto = time.monotonic()
         self.estado = None                # (seq, flags, x, y, z, dir, vel)
+        self.ext = EXT_VAZIO              # 1.16: carro, assento, arma (bytes do ESTADO2)
+        self.v2 = False                   # cliente novo (manda ESTADO2, recebe MUNDO2)
         self.hist = collections.deque()   # (tempo, estado) para o fantasma
 
 
@@ -87,13 +94,24 @@ class Sala:
                 log('[*] %s agora e %s' % (j.nome, nome)); j.nome = nome; self.ultimo_nomes = 0.0
             j.visto = agora
             con.enviar(b'GR' + bytes([VER, BEMVINDO, j.id, self.max]))
-        elif t == ESTADO and j and len(pkt) >= 4 + ST.size:
+        elif t in (ESTADO, ESTADO2) and j and len(pkt) >= 4 + ST.size:
             j.visto = agora
             j.estado = ST.unpack_from(pkt, 4)
+            if t == ESTADO2 and len(pkt) >= 4 + ST.size + EXT_TAM:
+                j.v2 = True; j.ext = bytes(pkt[4 + ST.size:4 + ST.size + EXT_TAM])
             if self.fantasma:
                 j.hist.append((agora, j.estado))
                 while j.hist and agora - j.hist[0][0] > FANTASMA_ATRASO + 1.0:
                     j.hist.popleft()
+        elif t == EVENTO and j and 5 <= len(pkt) <= 64 and j.estado:
+            j.visto = agora
+            pk = b'GR' + bytes([VER, EVENTO, j.id]) + bytes(pkt[4:])
+            me, r2 = j.estado, RAIO_VISAO * RAIO_VISAO
+            for o in self.por_con.values():
+                e = o.estado
+                if o is j or not o.v2 or not e: continue
+                if (e[2] - me[2]) ** 2 + (e[3] - me[3]) ** 2 > r2: continue
+                o.con.enviar(pk)
         elif t == TCHAU and j:
             self.sair(con, 'saiu')
 
@@ -134,18 +152,18 @@ class Sala:
                 e = o.estado
                 if o is j or not e or e[1] & F_FORA: continue
                 if (e[2] - me[2]) ** 2 + (e[3] - me[3]) ** 2 > r2: continue
-                ents.append(ENT.pack(o.id, *e))
+                ents.append(ENT.pack(o.id, *e) + (o.ext if j.v2 else b''))
             if self.fantasma:
                 alvo, antigo = agora - FANTASMA_ATRASO, None
                 for tm, st in j.hist:
                     if tm <= alvo: antigo = st
                     else: break
                 if antigo and not antigo[1] & F_FORA:
-                    ents.append(ENT.pack(ID_FANTASMA + j.id, *antigo))
+                    ents.append(ENT.pack(ID_FANTASMA + j.id, *antigo) + (EXT_VAZIO if j.v2 else b''))
             if not ents:
                 continue
-            ents = ents[:60]
-            con.enviar(b'GR' + bytes([VER, MUNDO, len(ents)]) + b''.join(ents))
+            ents = ents[:40]
+            con.enviar(b'GR' + bytes([VER, MUNDO2 if j.v2 else MUNDO, len(ents)]) + b''.join(ents))
 
 
 # ------------------------------------------------------------------ UDP
